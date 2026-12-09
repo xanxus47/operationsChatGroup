@@ -1,5 +1,12 @@
 <script lang="ts">
 	import { onMount, onDestroy, tick } from "svelte";
+	import {
+		normalizeDisplayName,
+		normalizeUsername,
+		validatePassword,
+		validateUsername,
+		type PublicUser
+	} from "$lib/auth";
 	import Send from "@lucide/svelte/icons/send";
 	import CheckCheck from "@lucide/svelte/icons/check-check";
 	import Users from "@lucide/svelte/icons/users";
@@ -9,19 +16,23 @@
 	import Check from "@lucide/svelte/icons/check";
 	import Trash2 from "@lucide/svelte/icons/trash-2";
 	import EllipsisVertical from "@lucide/svelte/icons/ellipsis-vertical";
+	import LogOut from "@lucide/svelte/icons/log-out";
 
 	interface Accomplishment {
 		id: string;
+		author_id?: string;
 		author: string;
 		department: string;
 		summary: string;
 		submitted_at: string;
-		edited_at?: string;
+		edited_at?: string | null;
 	}
+
+	type SessionUser = PublicUser;
 
 	const WORKER_HTTP = "https://accomplishment-dashboard.xanxus-086.workers.dev";
 	const WORKER_WS = "wss://accomplishment-dashboard.xanxus-086.workers.dev";
-	const IDENTITY_KEY = "accomdurable-identity";
+	const SESSION_KEY = "accomdurable-session";
 	const EDITS_KEY = "accomdurable-edits";
 	const DELETES_KEY = "accomdurable-deletes";
 
@@ -36,18 +47,24 @@
 		"#eeaf54"
 	];
 
-	let author = $state("");
+	let sessionToken = $state("");
+	let sessionUser = $state<SessionUser | null>(null);
+	let username = $state("");
+	let password = $state("");
+	let confirmPassword = $state("");
+	let displayName = $state("");
 	let department = $state("");
-	let claimedName = $state("");
-	let claimedDepartment = $state("");
 	let summary = $state("");
 	let reports = $state<Accomplishment[]>([]);
 	let connected = $state(false);
 	let httpReady = $state(false);
 	const live = $derived(connected || httpReady);
 	let submitting = $state(false);
+	let authBusy = $state(false);
 	let errorMsg = $state("");
-	let identityOpen = $state(false);
+	let authError = $state("");
+	let authOpen = $state(false);
+	let authMode = $state<"login" | "signup">("login");
 	let threadEl = $state<HTMLDivElement | null>(null);
 	let composerEl = $state<HTMLTextAreaElement | null>(null);
 	let editingId = $state<string | null>(null);
@@ -75,35 +92,37 @@
 		)
 	);
 
-	const myName = $derived(claimedName.trim());
-	const hasIdentity = $derived(myName.length > 0);
+	const myName = $derived(sessionUser?.displayName.trim() ?? "");
+	const hasIdentity = $derived(!!sessionUser);
 
 	function normalizeName(name: string) {
 		return name.trim().replace(/\s+/g, " ").toLowerCase();
 	}
 
 	function isMine(item: Accomplishment) {
-		return hasIdentity && normalizeName(item.author) === normalizeName(myName);
+		if (!sessionUser) return false;
+		if (item.author_id) return item.author_id === sessionUser.id;
+		return normalizeName(item.author) === normalizeName(sessionUser.displayName);
 	}
 
-	function isNameTaken(name: string) {
-		const key = normalizeName(name);
-		if (!key) return false;
-		if (key === normalizeName(claimedName)) return false;
-		return reports.some((item) => normalizeName(item.author) === key);
+	function authHeaders(json = false): HeadersInit {
+		const headers: Record<string, string> = {};
+		if (json) headers["Content-Type"] = "application/json";
+		if (sessionToken) headers.Authorization = `Bearer ${sessionToken}`;
+		return headers;
 	}
 
-	function suggestUniqueName(name: string) {
-		const base = name.trim().replace(/\s+/g, " ");
-		if (!base) return "";
-		if (!isNameTaken(base)) return base;
-		let n = 2;
-		while (isNameTaken(`${base} ${n}`)) n += 1;
-		return `${base} ${n}`;
+	function persistSession(token: string, user: SessionUser) {
+		sessionToken = token;
+		sessionUser = user;
+		localStorage.setItem(SESSION_KEY, JSON.stringify({ token, user }));
 	}
 
-	const nameConflict = $derived(isNameTaken(author));
-	const uniqueSuggestion = $derived(nameConflict ? suggestUniqueName(author) : "");
+	function clearSession() {
+		sessionToken = "";
+		sessionUser = null;
+		localStorage.removeItem(SESSION_KEY);
+	}
 
 	function initials(name: string) {
 		const parts = name.trim().split(/\s+/).filter(Boolean);
@@ -182,13 +201,6 @@
 		});
 	}
 
-	function persistIdentity() {
-		localStorage.setItem(
-			IDENTITY_KEY,
-			JSON.stringify({ author: claimedName.trim(), department: claimedDepartment.trim() })
-		);
-	}
-
 	function loadLocalEdits() {
 		try {
 			const raw = localStorage.getItem(EDITS_KEY);
@@ -253,46 +265,164 @@
 	}
 
 	function deleteMessage(item: Accomplishment) {
-		if (!isMine(item)) return;
+		if (!isMine(item) || !sessionToken) {
+			openAuth("login");
+			return;
+		}
 		closeMessageMenu();
 		if (editingId === item.id) cancelEdit();
+		const previous = reports;
 		removeReport(item.id);
-		persistDeletedId(item.id);
-		removeLocalEdit(item.id);
 
 		void fetch(`${WORKER_HTTP}/api/accomplishments/${item.id}`, {
 			method: "DELETE",
-			signal: AbortSignal.timeout(4000)
-		}).catch(() => {
-			/* keep the local delete if the worker has no delete route yet */
-		});
+			headers: authHeaders(),
+			signal: AbortSignal.timeout(8000)
+		})
+			.then(async (res) => {
+				if (res.ok) {
+					persistDeletedId(item.id);
+					removeLocalEdit(item.id);
+					return;
+				}
+				reports = previous;
+				const data = await res.json().catch(() => ({}));
+				errorMsg = data.error || "Could not delete that message.";
+			})
+			.catch(() => {
+				reports = previous;
+				errorMsg = "Could not delete that message.";
+			});
 	}
 
-	function openIdentity() {
-		author = claimedName;
-		department = claimedDepartment;
-		identityOpen = true;
+	function openAuth(mode: "login" | "signup" = sessionUser ? "login" : "login") {
+		authMode = mode;
+		authError = "";
+		password = "";
+		confirmPassword = "";
+		if (sessionUser) {
+			username = sessionUser.username;
+			displayName = sessionUser.displayName;
+			department = sessionUser.department;
+		}
+		authOpen = true;
 	}
 
-	function saveIdentity() {
-		if (!author.trim() || nameConflict) return;
-		claimedName = author.trim().replace(/\s+/g, " ");
-		claimedDepartment = department.trim();
-		author = claimedName;
-		department = claimedDepartment;
-		persistIdentity();
-		identityOpen = false;
+	function closeAuth() {
+		if (!sessionUser) return;
+		authOpen = false;
+		authError = "";
+		password = "";
+		confirmPassword = "";
 	}
 
-	function closeIdentity() {
-		author = claimedName;
-		department = claimedDepartment;
-		identityOpen = false;
+	async function restoreSession() {
+		try {
+			const saved = localStorage.getItem(SESSION_KEY);
+			if (!saved) return false;
+			const parsed = JSON.parse(saved) as { token?: string; user?: SessionUser };
+			if (!parsed.token) return false;
+			sessionToken = parsed.token;
+			const res = await fetch(`${WORKER_HTTP}/api/auth/me`, {
+				headers: { Authorization: `Bearer ${parsed.token}` },
+				signal: AbortSignal.timeout(8000)
+			});
+			if (!res.ok) {
+				clearSession();
+				return false;
+			}
+			const data = (await res.json()) as { user?: SessionUser };
+			if (!data.user) {
+				clearSession();
+				return false;
+			}
+			persistSession(parsed.token, data.user);
+			username = data.user.username;
+			displayName = data.user.displayName;
+			department = data.user.department;
+			return true;
+		} catch {
+			return false;
+		}
 	}
 
-	function useSuggestedName() {
-		if (!uniqueSuggestion) return;
-		author = uniqueSuggestion;
+	async function submitAuth() {
+		if (authBusy) return;
+		authError = "";
+		const userName = normalizeUsername(username);
+		const usernameError = validateUsername(userName);
+		if (usernameError) {
+			authError = usernameError;
+			return;
+		}
+		const passwordError = validatePassword(password);
+		if (passwordError) {
+			authError = passwordError;
+			return;
+		}
+		if (authMode === "signup") {
+			const name = normalizeDisplayName(displayName || userName);
+			if (name.length < 2) {
+				authError = "Display name is required.";
+				return;
+			}
+			if (password !== confirmPassword) {
+				authError = "Passwords do not match.";
+				return;
+			}
+		}
+
+		authBusy = true;
+		try {
+			const path = authMode === "signup" ? "/api/auth/signup" : "/api/auth/login";
+			const res = await fetch(`${WORKER_HTTP}${path}`, {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify(
+					authMode === "signup"
+						? {
+								username: userName,
+								password,
+								displayName: normalizeDisplayName(displayName || userName),
+								department: department.trim()
+							}
+						: { username: userName, password }
+				)
+			});
+			const data = (await res.json().catch(() => ({}))) as {
+				error?: string;
+				token?: string;
+				user?: SessionUser;
+			};
+			if (!res.ok || !data.token || !data.user) {
+				throw new Error(data.error || "Could not sign in.");
+			}
+			persistSession(data.token, data.user);
+			username = data.user.username;
+			displayName = data.user.displayName;
+			department = data.user.department;
+			password = "";
+			confirmPassword = "";
+			authOpen = false;
+		} catch (err) {
+			authError = err instanceof Error ? err.message : "Could not sign in.";
+		} finally {
+			authBusy = false;
+		}
+	}
+
+	async function logout() {
+		const token = sessionToken;
+		clearSession();
+		closeAuth();
+		if (token) {
+			void fetch(`${WORKER_HTTP}/api/auth/logout`, {
+				method: "POST",
+				headers: { Authorization: `Bearer ${token}` }
+			}).catch(() => {});
+		}
+		authMode = "login";
+		authOpen = true;
 	}
 
 	function resizeComposer() {
@@ -431,22 +561,11 @@
 	}
 
 	onMount(() => {
-		try {
-			const saved = localStorage.getItem(IDENTITY_KEY);
-			if (saved) {
-				const parsed = JSON.parse(saved) as { author?: string; department?: string };
-				author = parsed.author ?? "";
-				department = parsed.department ?? "";
-				claimedName = author;
-				claimedDepartment = department;
-			}
-		} catch {
-			/* ignore */
-		}
-
-		if (!claimedName.trim()) identityOpen = true;
 		socketStopped = false;
 		reconnectDelay = 500;
+		void restoreSession().then((ok) => {
+			if (!ok) authOpen = true;
+		});
 		void loadReportsHttp();
 		startHttpPoll();
 		connectWebSocket();
@@ -492,6 +611,10 @@
 
 	async function saveEdit() {
 		if (!editingId || !summary.trim() || submitting) return;
+		if (!sessionToken) {
+			openAuth("login");
+			return;
+		}
 
 		const id = editingId;
 		const nextSummary = summary.trim();
@@ -503,29 +626,33 @@
 		}
 
 		errorMsg = "";
+		const previous = reports;
 		const editedAt = new Date().toISOString();
 		const updated = { ...current, summary: nextSummary, edited_at: editedAt };
 		reports = reports.map((item) => (item.id === id ? updated : item));
-		persistLocalEdit(id, nextSummary, editedAt);
 		cancelEdit();
 
-		void fetch(`${WORKER_HTTP}/api/accomplishments/${id}`, {
-			method: "PATCH",
-			headers: { "Content-Type": "application/json" },
+		try {
+			const res = await fetch(`${WORKER_HTTP}/api/accomplishments/${id}`, {
+				method: "PATCH",
+				headers: authHeaders(true),
 				body: JSON.stringify({
-					summary: nextSummary,
-					author: claimedName
+					summary: nextSummary
 				}),
-			signal: AbortSignal.timeout(4000)
-		})
-			.then(async (res) => {
-				if (!res.ok) return;
-				const data = await res.json().catch(() => null);
-				if (data?.report) applyRemoteUpdate(data.report);
-			})
-			.catch(() => {
-				/* keep the local edit if the worker has no update route yet */
+				signal: AbortSignal.timeout(8000)
 			});
+			const data = await res.json().catch(() => null);
+			if (!res.ok) {
+				reports = previous;
+				errorMsg = data?.error || "Could not save that edit.";
+				return;
+			}
+			if (data?.report) applyRemoteUpdate(data.report);
+			persistLocalEdit(id, nextSummary, editedAt);
+		} catch {
+			reports = previous;
+			errorMsg = "Could not save that edit.";
+		}
 	}
 
 	async function submitReport() {
@@ -535,28 +662,29 @@
 		}
 		if (!summary.trim() || submitting) return;
 		if (!hasIdentity) {
-			openIdentity();
+			openAuth("login");
 			return;
 		}
 
 		submitting = true;
 		errorMsg = "";
-		persistIdentity();
 
 		try {
 			const res = await fetch(`${WORKER_HTTP}/api/accomplishments`, {
 				method: "POST",
-				headers: { "Content-Type": "application/json" },
+				headers: authHeaders(true),
 				body: JSON.stringify({
-					author: claimedName || "Anonymous",
-					department: claimedDepartment,
 					summary: summary.trim()
 				})
 			});
 
+			const data = await res.json().catch(() => ({}));
 			if (!res.ok) {
-				const data = await res.json().catch(() => ({}));
-				throw new Error(data.error || "Failed to submit report");
+				throw new Error(data.error || "Failed to send message");
+			}
+			if (data.report && !reports.some((item) => item.id === data.report.id)) {
+				reports = applyLocalState([...reports, data.report]);
+				void scrollToBottom(true);
 			}
 
 			summary = "";
@@ -603,27 +731,42 @@
 			</p>
 		</div>
 
-		<button
-			type="button"
-			class="flex max-w-[46%] items-center gap-2 rounded-xl px-2 py-1.5 text-left transition hover:bg-white/5"
-			onclick={openIdentity}
-		>
-			<div
-				class="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-[11px] font-bold text-white"
-				style="background: {hasIdentity ? avatarColor(myName) : '#3d4e5c'}"
+		<div class="flex max-w-[52%] items-center gap-1">
+			<button
+				type="button"
+				class="flex min-w-0 items-center gap-2 rounded-xl px-2 py-1.5 text-left transition hover:bg-white/5"
+				onclick={() => {
+					if (!hasIdentity) openAuth("login");
+				}}
 			>
-				{hasIdentity ? initials(myName) : "?"}
-			</div>
-			<div class="min-w-0 hidden sm:block">
-				<p class="truncate text-[13px] font-medium leading-tight">
-					{hasIdentity ? myName : "Set your name"}
-				</p>
-				<p class="truncate text-[11px] text-[#6d7f8f]">
-					{department.trim() || "Tap to edit identity"}
-				</p>
-			</div>
-			<Pencil class="h-3.5 w-3.5 shrink-0 text-[#6d7f8f]" />
-		</button>
+				<div
+					class="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-[11px] font-bold text-white"
+					style="background: {hasIdentity ? avatarColor(myName) : '#3d4e5c'}"
+				>
+					{hasIdentity ? initials(myName) : "?"}
+				</div>
+				<div class="min-w-0 hidden sm:block">
+					<p class="truncate text-[13px] font-medium leading-tight">
+						{hasIdentity ? myName : "Sign in"}
+					</p>
+					<p class="truncate text-[11px] text-[#6d7f8f]">
+						{hasIdentity
+							? sessionUser?.department.trim() || `@${sessionUser?.username}`
+							: "Create or use your account"}
+					</p>
+				</div>
+			</button>
+			{#if hasIdentity}
+				<button
+					type="button"
+					class="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-[#8ea6b7] transition hover:bg-white/5 hover:text-white"
+					onclick={() => void logout()}
+					aria-label="Sign out"
+				>
+					<LogOut class="h-3.5 w-3.5" />
+				</button>
+			{/if}
+		</div>
 	</header>
 
 	<div bind:this={threadEl} class="tg-wallpaper min-h-0 flex-1 overflow-y-auto px-3 py-3 sm:px-6">
@@ -791,7 +934,7 @@
 					? "Edit your message…"
 					: hasIdentity
 						? "Send a message now"
-						: "Set your name first…"}
+						: "Sign in to send a message…"}
 				disabled={!hasIdentity || submitting}
 				onkeydown={onComposerKeydown}
 				oninput={resizeComposer}
@@ -818,11 +961,11 @@
 	</form>
 </div>
 
-{#if identityOpen}
+{#if authOpen}
 	<div
 		class="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm"
-		onclick={closeIdentity}
-		onkeydown={(e) => e.key === "Escape" && closeIdentity()}
+		onclick={closeAuth}
+		onkeydown={(e) => e.key === "Escape" && closeAuth()}
 		role="presentation"
 	>
 		<div
@@ -832,66 +975,129 @@
 			role="dialog"
 			tabindex="-1"
 			aria-modal="true"
-			aria-labelledby="identity-title"
+			aria-labelledby="auth-title"
 		>
-			<button
-				type="button"
-				class="absolute right-3 top-3 flex h-8 w-8 items-center justify-center rounded-full text-[#8ea6b7] transition hover:bg-white/10 hover:text-white"
-				onclick={closeIdentity}
-				aria-label="Close"
-			>
-				<X class="h-4 w-4" />
-			</button>
+			{#if sessionUser}
+				<button
+					type="button"
+					class="absolute right-3 top-3 flex h-8 w-8 items-center justify-center rounded-full text-[#8ea6b7] transition hover:bg-white/10 hover:text-white"
+					onclick={closeAuth}
+					aria-label="Close"
+				>
+					<X class="h-4 w-4" />
+				</button>
+			{/if}
 			<div class="mb-4 flex items-center gap-3 pr-8">
 				<div
 					class="flex h-12 w-12 items-center justify-center rounded-full text-sm font-bold text-white"
-					style="background: {author.trim() ? avatarColor(author) : '#2aabee'}"
+					style="background: {(displayName || username).trim()
+						? avatarColor(displayName || username)
+						: '#2aabee'}"
 				>
-					{author.trim() ? initials(author) : "DA"}
+					{(displayName || username).trim() ? initials(displayName || username) : "DA"}
 				</div>
 				<div>
-					<h2 id="identity-title" class="text-base font-semibold text-[#e4ecf2]">Who is posting?</h2>
-					<p class="text-[13px] text-[#8ea6b7]">Your name shows on every report you send.</p>
+					<h2 id="auth-title" class="text-base font-semibold text-[#e4ecf2]">
+						{authMode === "signup" ? "Create an account" : "Sign in"}
+					</h2>
+					<p class="text-[13px] text-[#8ea6b7]">
+						{authMode === "signup"
+							? "Your account name is what the team sees in chat."
+							: "Use your account to send and edit your reports."}
+					</p>
 				</div>
 			</div>
 
-			<div class="grid gap-2.5">
+			<form
+				class="grid gap-2.5"
+				onsubmit={(e) => {
+					e.preventDefault();
+					void submitAuth();
+				}}
+			>
+				<div class="grid grid-cols-2 gap-1 rounded-xl bg-[#242f3d] p-1">
+					<button
+						type="button"
+						class="rounded-lg py-2 text-[13px] font-medium {authMode === 'login'
+							? 'bg-[#2aabee] text-white'
+							: 'text-[#8ea6b7]'}"
+						onclick={() => {
+							authMode = "login";
+							authError = "";
+						}}
+					>
+						Sign in
+					</button>
+					<button
+						type="button"
+						class="rounded-lg py-2 text-[13px] font-medium {authMode === 'signup'
+							? 'bg-[#2aabee] text-white'
+							: 'text-[#8ea6b7]'}"
+						onclick={() => {
+							authMode = "signup";
+							authError = "";
+						}}
+					>
+						Sign up
+					</button>
+				</div>
 				<input
 					type="text"
-					bind:value={author}
-					placeholder="Full name"
-					class="rounded-xl border-0 bg-[#242f3d] px-3 py-2.5 text-sm text-[#e4ecf2] outline-none placeholder:text-[#6d7f8f] {nameConflict
-						? 'ring-1 ring-[#f28b82]'
-						: ''}"
-				/>
-				<input
-					type="text"
-					bind:value={department}
-					placeholder="Office / Division (optional)"
+					bind:value={username}
+					autocomplete="username"
+					placeholder="Username"
 					class="rounded-xl border-0 bg-[#242f3d] px-3 py-2.5 text-sm text-[#e4ecf2] outline-none placeholder:text-[#6d7f8f]"
 				/>
-				{#if nameConflict}
-					<p class="text-[12px] leading-relaxed text-[#f28b82]">
-						That name is already in the chat. Try
-						<button
-							type="button"
-							class="font-semibold text-[#6ab2f2] underline-offset-2 hover:underline"
-							onclick={useSuggestedName}
-						>
-							{uniqueSuggestion}
-						</button>
-						instead.
-					</p>
+				<p class="px-1 text-[11px] text-[#6d7f8f]">
+					3–32 characters. Letters, numbers, dots, underscores, or hyphens.
+				</p>
+				{#if authMode === "signup"}
+					<input
+						type="text"
+						bind:value={displayName}
+						autocomplete="name"
+						placeholder="Display name"
+						class="rounded-xl border-0 bg-[#242f3d] px-3 py-2.5 text-sm text-[#e4ecf2] outline-none placeholder:text-[#6d7f8f]"
+					/>
+					<input
+						type="text"
+						bind:value={department}
+						autocomplete="organization"
+						placeholder="Office / Division (optional)"
+						class="rounded-xl border-0 bg-[#242f3d] px-3 py-2.5 text-sm text-[#e4ecf2] outline-none placeholder:text-[#6d7f8f]"
+					/>
+				{/if}
+				<input
+					type="password"
+					bind:value={password}
+					autocomplete={authMode === "signup" ? "new-password" : "current-password"}
+					placeholder={authMode === "signup" ? "Password (8+ characters)" : "Password"}
+					class="rounded-xl border-0 bg-[#242f3d] px-3 py-2.5 text-sm text-[#e4ecf2] outline-none placeholder:text-[#6d7f8f]"
+				/>
+				{#if authMode === "signup"}
+					<input
+						type="password"
+						bind:value={confirmPassword}
+						autocomplete="new-password"
+						placeholder="Confirm password"
+						class="rounded-xl border-0 bg-[#242f3d] px-3 py-2.5 text-sm text-[#e4ecf2] outline-none placeholder:text-[#6d7f8f]"
+					/>
+				{/if}
+				{#if authError}
+					<p class="text-[12px] leading-relaxed text-[#f28b82]">{authError}</p>
 				{/if}
 				<button
-					type="button"
+					type="submit"
 					class="mt-1 rounded-xl bg-[#2aabee] py-2.5 text-sm font-semibold text-white hover:bg-[#229ed9] disabled:opacity-40"
-					disabled={!author.trim() || nameConflict}
-					onclick={saveIdentity}
+					disabled={authBusy}
 				>
-					Join the feed
+					{authBusy
+						? "Please wait…"
+						: authMode === "signup"
+							? "Create account"
+							: "Sign in"}
 				</button>
-			</div>
+			</form>
 		</div>
 	</div>
 {/if}
