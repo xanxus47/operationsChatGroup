@@ -65,6 +65,7 @@
 	let authError = $state("");
 	let authOpen = $state(false);
 	let authMode = $state<"login" | "signup">("login");
+	let logoutConfirmOpen = $state(false);
 	let threadEl = $state<HTMLDivElement | null>(null);
 	let composerEl = $state<HTMLTextAreaElement | null>(null);
 	let editingId = $state<string | null>(null);
@@ -411,7 +412,16 @@
 		}
 	}
 
+	function requestLogout() {
+		logoutConfirmOpen = true;
+	}
+
+	function cancelLogout() {
+		logoutConfirmOpen = false;
+	}
+
 	async function logout() {
+		logoutConfirmOpen = false;
 		const token = sessionToken;
 		clearSession();
 		closeAuth();
@@ -760,7 +770,7 @@
 				<button
 					type="button"
 					class="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-[#8ea6b7] transition hover:bg-white/5 hover:text-white"
-					onclick={() => void logout()}
+					onclick={requestLogout}
 					aria-label="Sign out"
 				>
 					<LogOut class="h-3.5 w-3.5" />
@@ -960,6 +970,46 @@
 		</p>
 	</form>
 </div>
+
+{#if logoutConfirmOpen}
+	<div
+		class="fixed inset-0 z-[60] flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm"
+		onclick={cancelLogout}
+		onkeydown={(e) => e.key === "Escape" && cancelLogout()}
+		role="presentation"
+	>
+		<div
+			class="w-full max-w-sm rounded-2xl border border-white/10 bg-[#17212b] p-5 text-[#e4ecf2] shadow-2xl"
+			onclick={(e) => e.stopPropagation()}
+			onkeydown={(e) => e.stopPropagation()}
+			role="dialog"
+			tabindex="-1"
+			aria-modal="true"
+			aria-labelledby="logout-title"
+		>
+			<h2 id="logout-title" class="text-base font-semibold">Sign out?</h2>
+			<p class="mt-1.5 text-[13px] leading-relaxed text-[#8ea6b7]">
+				You’ll need your username and password to send messages again.
+			</p>
+			<div class="mt-4 grid grid-cols-2 gap-2">
+				<button
+					type="button"
+					class="rounded-xl bg-[#242f3d] py-2.5 text-sm font-medium text-[#e4ecf2] hover:bg-white/10"
+					onclick={cancelLogout}
+				>
+					Cancel
+				</button>
+				<button
+					type="button"
+					class="rounded-xl bg-[#e17076] py-2.5 text-sm font-semibold text-white hover:bg-[#d45d64]"
+					onclick={() => void logout()}
+				>
+					Sign out
+				</button>
+			</div>
+		</div>
+	</div>
+{/if}
 
 {#if authOpen}
 	<div
